@@ -1,4 +1,5 @@
 import warnings
+import contextlib
 from pathlib import Path, WindowsPath
 from collections import namedtuple
 from collections.abc import Generator, Callable
@@ -996,3 +997,13 @@ def _ensure_seed(seed):
     if seed is None:
         seed = np.random.default_rng(seed=None).integers(0, 2**63)
     return int(seed)
+
+
+@contextlib.contextmanager
+def _silence_output(silence: bool = True):
+    """Redirect stdout and stderr to devnull (e.g. to hide third-party progress bars) when `silence` is True."""
+    if not silence:
+        yield
+        return
+    with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+        yield

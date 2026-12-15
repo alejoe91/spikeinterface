@@ -1,10 +1,8 @@
-import contextlib
 import io
-import os
 import numpy as np
 from itertools import chain
 import importlib.util
-from spikeinterface.core.core_tools import slice_rows, materialize_array
+from spikeinterface.core.core_tools import slice_rows, materialize_array, _silence_output
 from spikeinterface.core.sortinganalyzer import register_result_extension, AnalyzerExtension
 from spikeinterface.core.template_tools import get_dense_templates_array
 from spikeinterface.core.sparsity import ChannelSparsity
@@ -309,12 +307,7 @@ def compute_slay_autoencoder_similarity(
         sorting_analyzer, autoencoder_params
     )
     # slay prints progress bars and losses (tqdm) regardless of its verbose flags
-    quiet = contextlib.ExitStack()
-    if not verbose:
-        devnull = quiet.enter_context(open(os.devnull, "w"))
-        quiet.enter_context(contextlib.redirect_stdout(devnull))
-        quiet.enter_context(contextlib.redirect_stderr(devnull))
-    with quiet:
+    with _silence_output(not verbose):
         model = slay.AE(num_chan=num_channels, num_samples=num_samples).to(device)
         spikes, labels = slay.extract_spike_snippets(
             sorting_analyzer, num_samples_before, num_samples_after, num_samples, num_channels

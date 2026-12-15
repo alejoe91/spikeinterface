@@ -1,7 +1,10 @@
 import warnings
 from typing import Tuple
 import math
+import itertools
+import tempfile
 import importlib.util
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +16,7 @@ else:
     HAVE_NUMBA = False
 
 from spikeinterface.core import SortingAnalyzer
+from spikeinterface.core.core_tools import _silence_output
 from spikeinterface.core.sorting_tools import apply_merges_to_sorting
 from spikeinterface.metrics.quality.misc_metrics import compute_refrac_period_violations
 from spikeinterface.metrics.spiketrain.metrics import compute_firing_rates
@@ -56,6 +60,7 @@ _compute_merge_presets = {
         "template_similarity",
         "slay_score",
     ],
+    "slay_external": ["slay_external"],
 }
 
 _required_extensions = {
@@ -65,6 +70,7 @@ _required_extensions = {
     "template_similarity": ["templates", "template_similarity"],
     "knn": ["templates", "spike_locations", "spike_amplitudes"],
     "slay_score": ["correlograms", "template_similarity"],
+    "slay_external": ["random_spikes", "waveforms", "templates", "correlograms", "noise_levels"],
 }
 
 
@@ -79,7 +85,7 @@ _default_step_params = {
         "sigma_smooth_ms": 0.6,
         "adaptative_window_thresh": 0.5,
     },
-    "template_similarity": {"similarity_method": "l1", "template_diff_thresh": 0.25},
+    "template_similarity": {"similarity_method": "l1", "similarity_method_kwargs": None, "template_diff_thresh": 0.25},
     "presence_distance": {"presence_distance_thresh": 100.0},
     "knn": {"k_nn": 10},
     "cross_contamination": {
@@ -89,8 +95,36 @@ _default_step_params = {
         "censored_period_ms": 0.3,
     },
     "quality_score": {"firing_contamination_balance": 1.5, "refractory_period_ms": 1.0, "censored_period_ms": 0.3},
-    "slay_score": {"k1": 0.25, "k2": 1.0, "slay_threshold": 0.5},
+    "slay_score": {
+        "k1": 0.25,
+        "k2": 1.0,
+        "slay_threshold": 0.5,
+        "auto_params": False,
+        "verbose": False,
+        "splitting_probability": 0.4,
+        "seed": 0,
+    },
+    "slay_external": {
+        "merge_parameters": "auto",
+        "similarity_type": "autoencoder",
+        "similarity_threshold": 0.4,
+        "max_distance": 100,
+        "maximum_contamination": 0.15,
+        "splitting_probability": 0.4,
+        "autoencoder_params": {"num_channels": 8},
+        "model_path": None,
+        "verbose": False,
+    },
 }
+
+
+def _get_required_extensions(step, params):
+    required = list(_required_extensions.get(step, []))
+    if step == "template_similarity" and params["similarity_method"] == "slay_autoencoder":
+        required = ["random_spikes", "waveforms"] + required
+    if step == "slay_score" and params["auto_params"]:
+        required += ["noise_levels", "spike_amplitudes"]
+    return required
 
 
 def compute_merge_unit_groups(
@@ -120,7 +154,14 @@ def compute_merge_unit_groups(
         * "knn": the two units are close in the feature space
         * "quality_score": the unit "quality score" is increased after the merge
         * "slay_score":  a combined score, factoring in a template similarity measure, a cross-correlation significance measure
-          and a sliding refractory period violation measure, based on the SLAy algorithm.
+          and a sliding refractory period violation measure, based on the SLAy algorithm. With `auto_params=True`,
+          `k1`, `k2` and `slay_threshold` are selected with the artificial-split procedure of the `slay` package
+          (requires `slay`, units with >= 1000 spikes, `noise_levels` and `spike_amplitudes`). The parameters are
+          scored with slay's greedy grouping, while the final groups use `resolve_graph`. The output of the `slay`
+          package is hidden unless `verbose=True`.
+        * "slay_external": runs the original SLAy algorithm (`slay.compute_slay_merges`) and keeps its merges.
+          Parameters are passed to `slay.compute_slay_merges`. Bugs of the `slay` package (e.g. units with fewer
+          than 2 waveforms) are not worked around. Its output is hidden unless `verbose=True`.
 
     The "quality score" factors in the increase in firing rate (**f**) due to the merge and a possible increase in
     contamination (**C**), wheighted by a factor **k** (`firing_contamination_balance`).
@@ -137,7 +178,7 @@ def compute_merge_unit_groups(
     ----------
     sorting_analyzer : SortingAnalyzer
         The SortingAnalyzer
-    preset : "similarity_correlograms" | "x_contaminations" | "temporal_splits" | "feature_neighbors" | None, default: "similarity_correlograms"
+    preset : "similarity_correlograms" | "x_contaminations" | "temporal_splits" | "feature_neighbors" | "slay" | "slay_external" | None, default: "similarity_correlograms"
         The preset to use for the auto-merge. Presets combine different steps into a recipe and focus on:
 
         * | "similarity_correlograms": mainly focused on template similarity and correlograms.
@@ -153,8 +194,14 @@ def compute_merge_unit_groups(
           | It uses the following steps: "num_spikes", "snr", "remove_contaminated", "unit_locations",
           | "knn", "quality_score"
         * | "slay": an approximate implementation of SLAy, original implementation at https://github.com/saikoukunt/SLAy.
-          | The spikeinterface version uses `template_similarity`, rather than an auto-encoder.
+          | By default, it uses the "l1" `template_similarity` rather than an auto-encoder. To use the SLAy
+          | auto-encoder similarity, set `steps_params={"template_similarity": {"similarity_method": "slay_autoencoder",
+          | "template_diff_thresh": 0.6}}` (the similarity is on a different scale: 0.6 matches SLAy's similarity
+          | threshold of 0.4). Set `steps_params={"slay_score": {"auto_params": True}}` to select k1, k2 and
+          | slay_threshold automatically.
           | It uses the following steps: "template_similarity", "slay_score"
+        * | "slay_external": the original SLAy implementation from the `slay` package.
+          | It uses the following steps: "slay_external"
 
         If `preset` is None, you can specify the steps manually with the `steps` parameter.
     resolve_graph : bool, default: True
@@ -166,7 +213,8 @@ def compute_merge_unit_groups(
     steps : None or list of str, default: None
         Which steps to run, if no preset is used.
         Pontential steps : "num_spikes", "snr", "remove_contaminated", "unit_locations", "correlogram",
-        "template_similarity", "presence_distance", "cross_contamination", "knn", "quality_score"
+        "template_similarity", "presence_distance", "cross_contamination", "knn", "quality_score", "slay_score",
+        "slay_external"
         Please check steps explanations above!
     steps_params : dict
         A dictionary whose keys are the steps, and keys are steps parameters.
@@ -206,17 +254,22 @@ def compute_merge_unit_groups(
             raise ValueError(f"preset must be one of {list(_compute_merge_presets.keys())}")
         steps = _compute_merge_presets[preset]
 
+    all_params = dict()
+    for step in steps:
+        assert step in _default_step_params, f"{step} is not a valid step"
+        all_params[step] = _default_step_params[step].copy()
+        if steps_params is not None and step in steps_params:
+            all_params[step].update(steps_params[step])
+
     # check at least one extension is needed
     at_least_one_extension_to_compute = False
     for step in steps:
-        assert step in _default_step_params, f"{step} is not a valid step"
-        if step in _required_extensions:
-            for ext in _required_extensions[step]:
-                if sorting_analyzer.has_extension(ext):
-                    continue
-                if not compute_needed_extensions:
-                    raise ValueError(f"{step} requires {ext} extension")
-                at_least_one_extension_to_compute = True
+        for ext in _get_required_extensions(step, all_params[step]):
+            if sorting_analyzer.has_extension(ext):
+                continue
+            if not compute_needed_extensions:
+                raise ValueError(f"{step} requires {ext} extension")
+            at_least_one_extension_to_compute = True
 
     if force_copy and at_least_one_extension_to_compute:
         # To avoid erasing the extensions of the user
@@ -227,20 +280,16 @@ def compute_merge_unit_groups(
     outs = dict()
 
     for step in steps:
-        if step in _required_extensions:
-            for ext in _required_extensions[step]:
-                if sorting_analyzer.has_extension(ext):
-                    continue
+        params = all_params[step]
+        for ext in _get_required_extensions(step, params):
+            if sorting_analyzer.has_extension(ext):
+                continue
 
-                # special case for templates
-                if ext == "templates" and not sorting_analyzer.has_extension("random_spikes"):
-                    sorting_analyzer.compute(["random_spikes", "templates"], **job_kwargs)
-                else:
-                    sorting_analyzer.compute(ext, **job_kwargs)
-
-        params = _default_step_params.get(step).copy()
-        if steps_params is not None and step in steps_params:
-            params.update(steps_params[step])
+            # special case for templates
+            if ext == "templates" and not sorting_analyzer.has_extension("random_spikes"):
+                sorting_analyzer.compute(["random_spikes", "templates"], **job_kwargs)
+            else:
+                sorting_analyzer.compute(ext, **job_kwargs)
 
         # STEP : remove units with too few spikes
         if step == "num_spikes":
@@ -320,11 +369,15 @@ def compute_merge_unit_groups(
         # STEP : check if potential merge with CC also have template similarity
         elif step == "template_similarity":
             template_similarity_ext = sorting_analyzer.get_extension("template_similarity")
-            if template_similarity_ext.params["method"] == params["similarity_method"]:
+            method_kwargs = params["similarity_method_kwargs"] or {}
+            stored_method_kwargs = template_similarity_ext.params.get("method_kwargs", {})
+            if template_similarity_ext.params["method"] == params["similarity_method"] and all(
+                stored_method_kwargs.get(k) == v for k, v in method_kwargs.items()
+            ):
                 templates_similarity = template_similarity_ext.get_data()
             else:
                 template_similarity_ext = sorting_analyzer.compute(
-                    "template_similarity", method=params["similarity_method"], save=False
+                    "template_similarity", method=params["similarity_method"], method_kwargs=method_kwargs, save=False
                 )
                 templates_similarity = template_similarity_ext.get_data()
             templates_diff = 1 - templates_similarity
@@ -373,11 +426,44 @@ def compute_merge_unit_groups(
             outs["pairs_decreased_score"] = pairs_decreased_score
 
         elif step == "slay_score":
+            if params["auto_params"]:
+                template_diff_thresh = all_params.get(
+                    "template_similarity", _default_step_params["template_similarity"]
+                )["template_diff_thresh"]
+                # slay prints progress bars regardless of verbosity
+                with _silence_output(not params["verbose"]):
+                    auto_params = _select_slay_params(
+                        sorting_analyzer, template_diff_thresh, params["splitting_probability"], params["seed"]
+                    )
+                if auto_params is None:
+                    warnings.warn("slay_score: no valid artificial splits, using the fixed k1, k2 and slay_threshold")
+                else:
+                    params = {**params, **{k: auto_params[k] for k in ("k1", "k2", "slay_threshold")}}
+                    outs["slay_auto_params"] = auto_params
+
             M_ij = compute_slay_matrix(
                 sorting_analyzer, params["k1"], params["k2"], templates_diff=outs["templates_diff"], pair_mask=pair_mask
             )
 
             pair_mask = pair_mask & (M_ij > params["slay_threshold"])
+
+        elif step == "slay_external":
+            import slay
+
+            slay_params = params.copy()
+            verbose = slay_params.pop("verbose")
+            with tempfile.TemporaryDirectory() as tmp_folder, _silence_output(not verbose):
+                # slay requires a model path for the autoencoder
+                if slay_params["model_path"] is None:
+                    slay_params["model_path"] = str(Path(tmp_folder) / "autoencoder.pt")
+                slay_merges, _, slay_metrics = slay.compute_slay_merges(sorting_analyzer, **slay_params, **job_kwargs)
+            slay_pair_mask = np.zeros_like(pair_mask)
+            for group in slay_merges:
+                group_indices = sorted(sorting.ids_to_indices(group))
+                for ind1, ind2 in itertools.combinations(group_indices, 2):
+                    slay_pair_mask[ind1, ind2] = True
+            pair_mask = pair_mask & slay_pair_mask
+            outs["slay_metrics"] = slay_metrics
 
     # FINAL STEP : create the final list from pair_mask boolean matrix
     ind1, ind2 = np.nonzero(pair_mask)
@@ -1403,6 +1489,58 @@ def compute_slay_matrix(
     M_ij = sigma_ij + k1 * rho_ij - k2 * eta_ij
 
     return M_ij
+
+
+def _select_slay_params(sorting_analyzer, template_diff_thresh, splitting_probability, seed):
+    """
+    Select k1, k2 and slay_threshold with the artificial-split procedure of the `slay` package.
+
+    Units of `sorting_analyzer` are artificially split, and the parameters giving the best trade-off between the
+    fraction of merged units and the recall of the artificial splits are selected. Returns None if no valid
+    artificial split could be made.
+    """
+    try:
+        import slay
+        from slay.autoselect_params import compute_parameter_performances, get_pareto_frontier, get_best_parameters
+    except ImportError as e:
+        raise ImportError("'auto_params' requires the `slay` package: `pip install slay`") from e
+
+    # slay only splits units with at least 1000 spikes
+    if np.all(sorting_analyzer.sorting.count_num_spikes_per_unit(outputs="array") < 1000):
+        return None
+    try:
+        split_analyzer, split_ids, split_types = slay.make_artificial_splits(
+            sorting_analyzer, splitting_probability, random_seed=seed
+        )
+    except ValueError as e:
+        # slay does not guard against selecting no units to split
+        if "at least one unit to split" not in str(e):
+            raise
+        return None
+    if len(split_ids) == 0:
+        return None
+
+    # the similarity extension (and the slay autoencoder) is carried over by split_units, so it is not retrained
+    similarity = split_analyzer.get_extension("template_similarity").get_data()
+    num_units = similarity.shape[0]
+    mask = np.triu(np.ones((num_units, num_units), dtype=bool), 1) & (1 - similarity < template_diff_thresh)
+    rho_ij, eta_ij = compute_xcorr_and_rp(split_analyzer, mask)
+    parameter_combinations, percents_merged, recalls = compute_parameter_performances(
+        None, split_analyzer, list(split_ids.values()), list(split_types.values()), similarity, rho_ij, eta_ij
+    )
+    pareto_indices = get_pareto_frontier(percents_merged, recalls)
+    best = get_best_parameters(
+        [parameter_combinations[i] for i in pareto_indices], percents_merged[pareto_indices], recalls[pareto_indices]
+    )
+    if best is None:
+        # combinations are ordered from most to least conservative
+        best = parameter_combinations[pareto_indices[0]]
+    return dict(
+        k1=float(best["k1"]),
+        k2=float(best["k2"]),
+        slay_threshold=float(best["merge_threshold"]),
+        parameter_combinations=parameter_combinations,
+    )
 
 
 def compute_xcorr_and_rp(sorting_analyzer: SortingAnalyzer, pair_mask: np.ndarray):

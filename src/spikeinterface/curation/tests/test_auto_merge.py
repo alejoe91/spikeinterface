@@ -90,3 +90,50 @@ if __name__ == "__main__":
     test_compute_merge_unit_groups(sorting_analyzer, preset=preset)
     test_auto_merge_units(sorting_analyzer)
     test_auto_merge_units_iterative(sorting_analyzer)
+
+
+def test_compute_merge_unit_groups_slay_package():
+    pytest.importorskip("torch")
+    pytest.importorskip("slay")
+    from spikeinterface.core import generate_ground_truth_recording
+    from spikeinterface.core.generate import inject_some_split_units
+
+    recording, sorting = generate_ground_truth_recording(
+        durations=[100.0],
+        num_channels=16,
+        num_units=12,
+        generate_sorting_kwargs=dict(firing_rates=20.0, refractory_period_ms=4.0),
+        seed=2205,
+    )
+    sorting, _ = inject_some_split_units(sorting, split_ids=sorting.unit_ids[:1], num_split=2, output_ids=True, seed=42)
+    sorting_analyzer = create_sorting_analyzer(
+        sorting, recording, sparse=True, sparsity_kwargs=dict(method="closest_channels", num_channels=8)
+    )
+    sorting_analyzer.compute(
+        ["noise_levels", "random_spikes", "waveforms", "templates", "correlograms", "spike_amplitudes"]
+    )
+
+    merge_unit_groups, outs = compute_merge_unit_groups(
+        sorting_analyzer,
+        preset="slay",
+        steps_params={
+            "template_similarity": {
+                "similarity_method": "slay_autoencoder",
+                "similarity_method_kwargs": dict(num_epochs=1, seed=0),
+                "template_diff_thresh": 0.6,
+            },
+            "slay_score": {"auto_params": True, "splitting_probability": 1.0},
+        },
+        extra_outputs=True,
+    )
+    assert isinstance(merge_unit_groups, list)
+    assert {"k1", "k2", "slay_threshold"} <= set(outs["slay_auto_params"])
+
+    merge_unit_groups, outs = compute_merge_unit_groups(
+        sorting_analyzer,
+        preset="slay_external",
+        steps_params={"slay_external": {"similarity_type": "l2"}},
+        extra_outputs=True,
+    )
+    assert isinstance(merge_unit_groups, list)
+    assert "final_metric" in outs["slay_metrics"]
