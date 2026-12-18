@@ -421,6 +421,20 @@ def test_load_in_lazy_mode(tmp_path, dataset, format):
     )
 
     sorting_analyzer.compute(["random_spikes", "templates", "spike_amplitudes"])
+
+    # with load_extensions=False, select/split carry over saved extensions that were never accessed,
+    # without overwriting extensions recomputed in memory
+    sorting_analyzer_ro = load_sorting_analyzer(folder, format="auto", load_extensions=False, read_only=True)
+    selected_analyzer = sorting_analyzer_ro.select_units(sorting_analyzer_ro.unit_ids[:2])
+    assert selected_analyzer.has_extension("templates") and selected_analyzer.has_extension("spike_amplitudes")
+    # extensions= carries only the requested ones plus their parents
+    selected_analyzer = sorting_analyzer_ro.select_units(sorting_analyzer_ro.unit_ids[:2], extensions=["templates"])
+    assert set(selected_analyzer.extensions) == {"random_spikes", "templates"}
+    sorting_analyzer_ro.compute("random_spikes", max_spikes_per_unit=7)
+    selected_analyzer = sorting_analyzer_ro.select_units(sorting_analyzer_ro.unit_ids[:2])
+    assert selected_analyzer.get_extension("random_spikes").params["max_spikes_per_unit"] == 7
+    del sorting_analyzer_ro, selected_analyzer
+
     # load in lazy mode and check that spike vector and extension data are memmap
     sorting_analyzer_lazy = load_sorting_analyzer(folder, format="auto", lazy=True)
 
@@ -449,6 +463,15 @@ def test_load_in_lazy_mode(tmp_path, dataset, format):
     sorting_analyzer_reloaded = load_sorting_analyzer(folder, format="auto", lazy=True)
     random_spikes_ext = sorting_analyzer_reloaded.get_extension("random_spikes")
     assert random_spikes_ext.params["max_spikes_per_unit"] != 20
+
+    # a read-only analyzer can be split/selected in memory, but not saved to disk
+    unit_ids = sorting_analyzer_lazy_ro.unit_ids
+    num_spikes = sorting_analyzer_lazy_ro.sorting.count_num_spikes_per_unit()[unit_ids[0]]
+    split_indices = [np.arange(num_spikes // 2), np.arange(num_spikes // 2, num_spikes)]
+    split_analyzer = sorting_analyzer_lazy_ro.split_units({unit_ids[0]: split_indices}, format="memory")
+    assert split_analyzer.get_num_units() == len(unit_ids) + 1
+    with pytest.raises(ValueError):
+        sorting_analyzer_lazy_ro.save_as(format="binary_folder", folder=tmp_path / "read_only_save_as")
 
     # Drop lazy SAs so their memmaps are released before tmp_path cleanup.
     del sorting_analyzer_lazy, sorting_analyzer_reloaded, sorting_analyzer_lazy_ro

@@ -1523,6 +1523,7 @@ class SortingAnalyzer:
         splitting_mode="soft",
         split_new_unit_ids=None,
         backend_options=None,
+        extensions=None,
         verbose=False,
         **job_kwargs,
     ) -> "SortingAnalyzer":
@@ -1565,6 +1566,9 @@ class SortingAnalyzer:
 
                 * storage_options: dict | None (fsspec storage options)
                 * saving_options: dict | None (additional saving options for creating and saving datasets, e.g. compression/filters for zarr)
+        extensions : list[str] | None, default: None
+            The extensions to carry over to the new SortingAnalyzer, together with their dependencies.
+            If None, all extensions are carried over.
         job_kwargs : keyword arguments
             Keyword arguments for the job parallelization.
 
@@ -1573,17 +1577,37 @@ class SortingAnalyzer:
         new_sorting_analyzer : SortingAnalyzer
             The newly created SortingAnalyzer object.
         """
-        if self._read_only:
+        # an in-memory result does not write anything, so it is allowed from a read-only analyzer
+        if self._read_only and format != "memory":
             raise ValueError(
-                "Cannot save, select, merge or split units when the SortingAnalyzer is read-only. "
-                "Please load the SortingAnalyzer with read_only=False."
+                "Cannot save, select, merge or split units to disk when the SortingAnalyzer is read-only. "
+                "Use format='memory' or load the SortingAnalyzer with read_only=False."
             )
-        if self._lazy:
-            # extensions are only registered in self.extensions on first access when lazy, so a lazily
-            # loaded analyzer that hasn't touched every extension yet would otherwise silently lose any
-            # untouched extension during copy/select/merge/split below. Force-load the registry (this
-            # keeps each extension's data as a memmap/zarr handle, it does not eagerly materialize it).
-            self.load_all_saved_extension()
+        if extensions is None:
+            if self.format != "memory":
+                # saved extensions are only registered in self.extensions on first access (lazy mode or
+                # load_extensions=False), so an untouched extension would otherwise be silently lost during
+                # copy/select/merge/split below. Load the missing ones (as memmap/zarr handles when lazy), without
+                # overwriting extensions already in memory, which may have been recomputed without saving.
+                for extension_name in self.get_saved_extension_names():
+                    if extension_name not in self.extensions:
+                        self.load_extension(extension_name)
+            extension_names = list(self.extensions.keys())
+        else:
+            # carry only the requested extensions and the parents they depend on (loaded on demand)
+            extension_names = []
+            to_visit = list(extensions)
+            while len(to_visit) > 0:
+                extension_name = to_visit.pop()
+                if extension_name in extension_names:
+                    continue
+                extension = self.get_extension(extension_name)
+                if extension is None:
+                    raise ValueError(f"Extension {extension_name} is not computed and cannot be carried over")
+                extension_names.append(extension_name)
+                to_visit.extend(
+                    dep for dep in extension.get_any_dependencies(**extension.params) if self.has_extension(dep)
+                )
         if self.has_recording():
             recording = self._recording
         elif self.has_temporary_recording():
@@ -1733,7 +1757,7 @@ class SortingAnalyzer:
 
         recompute_dict = {}
         extensions_to_compute = _sort_extensions_by_dependency(
-            {ext.extension_name: ext.params for ext in self.extensions.values()}
+            {name: self.extensions[name].params for name in extension_names}
         )
         for extension_name in extensions_to_compute:
             extension = self.extensions[extension_name]
@@ -1769,7 +1793,7 @@ class SortingAnalyzer:
 
         return new_sorting_analyzer
 
-    def save_as(self, format="memory", folder=None, backend_options=None) -> "SortingAnalyzer":
+    def save_as(self, format="memory", folder=None, backend_options=None, extensions=None) -> "SortingAnalyzer":
         """
         Save SortingAnalyzer object into another format.
         Uselful for memory to zarr or memory to binary.
@@ -1789,12 +1813,16 @@ class SortingAnalyzer:
 
                 * storage_options: dict | None (fsspec storage options)
                 * saving_options: dict | None (additional saving options for creating and saving datasets, e.g. compression/filters for zarr)
+        extensions : list[str] | None, default: None
+            The extensions to carry over, together with their dependencies. If None, all extensions are carried over.
         """
         if format == "zarr":
             folder = clean_zarr_folder_name(folder)
-        return self._save_or_select_or_merge_or_split(format=format, folder=folder, backend_options=backend_options)
+        return self._save_or_select_or_merge_or_split(
+            format=format, folder=folder, backend_options=backend_options, extensions=extensions
+        )
 
-    def select_units(self, unit_ids, format="memory", folder=None) -> "SortingAnalyzer":
+    def select_units(self, unit_ids, format="memory", folder=None, extensions=None) -> "SortingAnalyzer":
         """
         This method is equivalent to `save_as()` but with a subset of units.
         Filters units by creating a new sorting analyzer object in a new folder.
@@ -1810,6 +1838,8 @@ class SortingAnalyzer:
         folder : Path | None, default: None
             The new folder where the analyzer with selected units is copied if `format` is
             "binary_folder" or "zarr"
+        extensions : list[str] | None, default: None
+            The extensions to carry over, together with their dependencies. If None, all extensions are carried over.
 
         Returns
         -------
@@ -1818,7 +1848,9 @@ class SortingAnalyzer:
         """
         if format == "zarr":
             folder = clean_zarr_folder_name(folder)
-        return self._save_or_select_or_merge_or_split(format=format, folder=folder, unit_ids=unit_ids)
+        return self._save_or_select_or_merge_or_split(
+            format=format, folder=folder, unit_ids=unit_ids, extensions=extensions
+        )
 
     def _select_channels(self, channel_ids) -> "SortingAnalyzer":
         """
@@ -1887,7 +1919,7 @@ class SortingAnalyzer:
             )
         return new_sorting_analyzer
 
-    def remove_units(self, remove_unit_ids, format="memory", folder=None) -> "SortingAnalyzer":
+    def remove_units(self, remove_unit_ids, format="memory", folder=None, extensions=None) -> "SortingAnalyzer":
         """
         This method is equivalent to `save_as()` but with removal of a subset of units.
         Filters units by creating a new sorting analyzer object in a new folder.
@@ -1903,6 +1935,8 @@ class SortingAnalyzer:
         folder : Path or None, default: None
             The new folder where the analyzer without removed units is copied if `format`
             is "binary_folder" or "zarr"
+        extensions : list[str] | None, default: None
+            The extensions to carry over, together with their dependencies. If None, all extensions are carried over.
 
         Returns
         -------
@@ -1912,7 +1946,9 @@ class SortingAnalyzer:
         unit_ids = self.unit_ids[~np.isin(self.unit_ids, remove_unit_ids)]
         if format == "zarr":
             folder = clean_zarr_folder_name(folder)
-        return self._save_or_select_or_merge_or_split(format=format, folder=folder, unit_ids=unit_ids)
+        return self._save_or_select_or_merge_or_split(
+            format=format, folder=folder, unit_ids=unit_ids, extensions=extensions
+        )
 
     def merge_units(
         self,
@@ -1926,6 +1962,7 @@ class SortingAnalyzer:
         return_new_unit_ids: bool = False,
         format: str = "memory",
         folder: Path | str | None = None,
+        extensions: list[str] | None = None,
         verbose: bool = False,
         **job_kwargs,
     ) -> "SortingAnalyzer | tuple[SortingAnalyzer, list[int | str]]":
@@ -1966,6 +2003,8 @@ class SortingAnalyzer:
             The new folder where the analyzer with merged units is copied for `format` "binary_folder" or "zarr"
         format : "memory" | "binary_folder" | "zarr", default: "memory"
             The format of SortingAnalyzer
+        extensions : list[str] | None, default: None
+            The extensions to carry over, together with their dependencies. If None, all extensions are carried over.
         verbose : bool, default: False
             Whether to display calculations (such as sparsity estimation)
 
@@ -2037,6 +2076,7 @@ class SortingAnalyzer:
             sparsity_overlap=sparsity_overlap,
             verbose=verbose,
             merge_new_unit_ids=new_unit_ids,
+            extensions=extensions,
             **job_kwargs,
         )
         if return_new_unit_ids:
@@ -2052,6 +2092,7 @@ class SortingAnalyzer:
         return_new_unit_ids: bool = False,
         format: str = "memory",
         folder: Path | str | None = None,
+        extensions: list[str] | None = None,
         verbose: bool = False,
         **job_kwargs,
     ) -> "SortingAnalyzer | tuple[SortingAnalyzer, list[int | str]]":
@@ -2082,6 +2123,8 @@ class SortingAnalyzer:
             The new folder where the analyzer with merged units is copied for `format` "binary_folder" or "zarr"
         format : "memory" | "binary_folder" | "zarr", default: "memory"
             The format of SortingAnalyzer
+        extensions : list[str] | None, default: None
+            The extensions to carry over, together with their dependencies. If None, all extensions are carried over.
         verbose : bool, default: False
             Whether to display calculations (such as sparsity estimation)
 
@@ -2109,6 +2152,7 @@ class SortingAnalyzer:
             unit_ids=all_unit_ids,
             verbose=verbose,
             split_new_unit_ids=new_unit_ids,
+            extensions=extensions,
             **job_kwargs,
         )
         if return_new_unit_ids:
